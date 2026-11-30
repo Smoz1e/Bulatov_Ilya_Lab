@@ -13,7 +13,7 @@ test:
 	go test -race -cover ./...
 
 test-integration:
-	set -a; . ./.env; set +a; go test -tags=integration ./internal/repository/...
+	set -a; . ./.env; set +a; go test -race -tags=integration ./internal/repository/... ./cmd/trip-service
 
 generate:
 	go tool oapi-codegen -config api/oapi-codegen.yaml contracts/openapi/trip-service.openapi.yaml

@@ -114,8 +114,18 @@ func New(ctx context.Context, cfg config.Config) (*Application, error) {
 func (application *Application) Close(ctx context.Context) error {
 	workerErr := application.positions.Stop(ctx)
 	application.push.Close()
-	application.pool.Close()
-	return errors.Join(workerErr, application.telemetry.Shutdown(ctx))
+	poolClosed := make(chan struct{})
+	go func() {
+		application.pool.Close()
+		close(poolClosed)
+	}()
+	var poolErr error
+	select {
+	case <-poolClosed:
+	case <-ctx.Done():
+		poolErr = fmt.Errorf("close database pool: %w", ctx.Err())
+	}
+	return errors.Join(workerErr, poolErr, application.telemetry.Shutdown(ctx))
 }
 
 func logLevel(value string) (slog.Level, error) {

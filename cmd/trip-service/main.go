@@ -37,6 +37,9 @@ func run(ctx context.Context) (err error) {
 		defer cancel()
 		if shutdownErr := application.Server.Shutdown(shutdownCtx); shutdownErr != nil {
 			err = errors.Join(err, fmt.Errorf("shutdown HTTP server: %w", shutdownErr))
+			if closeErr := application.Server.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close HTTP server: %w", closeErr))
+			}
 		}
 		if closeErr := application.Close(shutdownCtx); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close application: %w", closeErr))
