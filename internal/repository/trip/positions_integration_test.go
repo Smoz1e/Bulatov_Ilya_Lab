@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/infra/postgres/transaction"
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 	repository "github.com/Smoz1e/Bulatov_Ilya_Lab/internal/repository/trip"
@@ -40,8 +42,15 @@ func TestPositionUpdatesLatestTimeAndRollsBack(t *testing.T) {
 	if !last.Equal(newTime) {
 		t.Fatalf("last_position_at = %s, want %s", last, newTime)
 	}
+	positions, err := repo.ListPositions(ctx, value.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(positions) != 2 || !positions[0].RecordedAt.Equal(newTime.Add(-time.Minute)) || !positions[1].RecordedAt.Equal(newTime) {
+		t.Fatalf("unexpected position order: %v", positions)
+	}
 	failure := errors.New("rollback")
-	err := manager.Do(ctx, func(txCtx context.Context) error {
+	err = manager.Do(ctx, func(txCtx context.Context) error {
 		if _, err := repo.SavePosition(txCtx, model.Position{TripID: value.ID, Coordinates: model.Coordinates{Latitude: 1, Longitude: 2}, RecordedAt: newTime.Add(time.Minute)}); err != nil {
 			return err
 		}
@@ -96,5 +105,14 @@ func TestStaleTripsExcludeFreshAndCompleted(t *testing.T) {
 	}
 	if !found[stale.ID.String()] || found[fresh.ID.String()] || found[finished.ID.String()] {
 		t.Fatalf("unexpected stale trips: %v", found)
+	}
+	for _, tc := range []struct {
+		id   uuid.UUID
+		want bool
+	}{{stale.ID, true}, {fresh.ID, false}, {finished.ID, false}, {uuid.New(), false}} {
+		got, err := repo.IsStale(ctx, tc.id, time.Hour)
+		if err != nil || got != tc.want {
+			t.Errorf("IsStale(%s) = %v, %v; want %v", tc.id, got, err, tc.want)
+		}
 	}
 }

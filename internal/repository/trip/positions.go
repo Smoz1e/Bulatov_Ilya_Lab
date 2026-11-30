@@ -2,36 +2,53 @@ package trip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/infra/postgres/transaction"
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 )
 
 func (repository *Repository) SavePosition(ctx context.Context, position model.Position) (model.Position, error) {
+	insert, insertArgs, err := repository.builder.Insert("trip_positions").
+		Columns("trip_id", "latitude", "longitude", "recorded_at").
+		Values(position.TripID, position.Coordinates.Latitude, position.Coordinates.Longitude, position.RecordedAt).
+		Suffix("RETURNING id").ToSql()
+	if err != nil {
+		return model.Position{}, fmt.Errorf("build insert position: %w", err)
+	}
+	update, updateArgs, err := repository.builder.Update("trips").
+		Set("last_position_at", sq.Expr("GREATEST(last_position_at, ?)", position.RecordedAt)).
+		Set("updated_at", sq.Expr("now()")).Where(sq.Eq{"id": position.TripID}).ToSql()
+	if err != nil {
+		return model.Position{}, fmt.Errorf("build update last position: %w", err)
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, repository.queryTimeout)
 	defer cancel()
 	db := transaction.FromContext(queryCtx, repository.pool)
-	if err := db.QueryRow(queryCtx, `INSERT INTO trip_positions (trip_id, latitude, longitude, recorded_at)
-		VALUES ($1, $2, $3, $4) RETURNING id`, position.TripID,
-		position.Coordinates.Latitude, position.Coordinates.Longitude, position.RecordedAt).Scan(&position.ID); err != nil {
+	if err := db.QueryRow(queryCtx, insert, insertArgs...).Scan(&position.ID); err != nil {
 		return model.Position{}, fmt.Errorf("insert position: %w", err)
 	}
-	if _, err := db.Exec(queryCtx, `UPDATE trips SET last_position_at = GREATEST(last_position_at, $2),
-		updated_at = now() WHERE id = $1`, position.TripID, position.RecordedAt); err != nil {
+	if _, err := db.Exec(queryCtx, update, updateArgs...); err != nil {
 		return model.Position{}, fmt.Errorf("update last position: %w", err)
 	}
 	return position, nil
 }
 
 func (repository *Repository) ListPositions(ctx context.Context, id uuid.UUID) ([]model.Position, error) {
+	query, args, err := repository.builder.Select("id", "trip_id", "latitude", "longitude", "recorded_at").
+		From("trip_positions").Where(sq.Eq{"trip_id": id}).OrderBy("recorded_at", "id").ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("build list positions: %w", err)
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, repository.queryTimeout)
 	defer cancel()
-	rows, err := transaction.FromContext(queryCtx, repository.pool).Query(queryCtx, `SELECT id, trip_id, latitude, longitude, recorded_at
-		FROM trip_positions WHERE trip_id = $1 ORDER BY recorded_at, id`, id)
+	rows, err := transaction.FromContext(queryCtx, repository.pool).Query(queryCtx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list positions: %w", err)
 	}
@@ -52,11 +69,14 @@ func (repository *Repository) ListPositions(ctx context.Context, id uuid.UUID) (
 }
 
 func (repository *Repository) StaleTrips(ctx context.Context, after time.Duration) ([]model.StaleTrip, error) {
+	query, args, err := repository.staleQuery(after).Columns("id", "driver_id").
+		OrderBy("COALESCE(last_position_at, started_at)", "id").ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("build stale trips query: %w", err)
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, repository.queryTimeout)
 	defer cancel()
-	rows, err := transaction.FromContext(queryCtx, repository.pool).Query(queryCtx, `SELECT id, driver_id FROM trips
-		WHERE status = 'active' AND COALESCE(last_position_at, started_at) < now() - ($1 * interval '1 second')
-		ORDER BY COALESCE(last_position_at, started_at), id`, after.Seconds())
+	rows, err := transaction.FromContext(queryCtx, repository.pool).Query(queryCtx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("select stale trips: %w", err)
 	}
@@ -76,14 +96,24 @@ func (repository *Repository) StaleTrips(ctx context.Context, after time.Duratio
 }
 
 func (repository *Repository) IsStale(ctx context.Context, id uuid.UUID, after time.Duration) (bool, error) {
+	query, args, err := repository.staleQuery(after).Columns("1").Where(sq.Eq{"id": id}).ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build stale trip check: %w", err)
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, repository.queryTimeout)
 	defer cancel()
-	var stale bool
-	err := transaction.FromContext(queryCtx, repository.pool).QueryRow(queryCtx, `SELECT EXISTS (
-		SELECT 1 FROM trips WHERE id = $1 AND status = 'active'
-		AND COALESCE(last_position_at, started_at) < now() - ($2 * interval '1 second'))`, id, after.Seconds()).Scan(&stale)
+	var found int
+	err = transaction.FromContext(queryCtx, repository.pool).QueryRow(queryCtx, query, args...).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("check stale trip: %w", err)
 	}
-	return stale, nil
+	return true, nil
+}
+
+func (repository *Repository) staleQuery(after time.Duration) sq.SelectBuilder {
+	return repository.builder.Select().From("trips").Where("status = 'active'").
+		Where("COALESCE(last_position_at, started_at) < now() - (? * interval '1 second')", after.Seconds())
 }
