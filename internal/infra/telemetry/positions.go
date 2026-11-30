@@ -66,7 +66,7 @@ func (metrics *positionMetrics) WorkerChange(_ context.Context, delta int64) {
 func (metrics *positionMetrics) PositionRequest(ctx context.Context, result string, seconds float64) {
 	attrs := metric.WithAttributes(attribute.String("result", result))
 	metrics.requests.Add(ctx, 1, attrs)
-	if result != "cancelled" {
+	if result != "cancelled" && result != "dropped" {
 		metrics.duration.Record(ctx, seconds, attrs)
 	}
 }

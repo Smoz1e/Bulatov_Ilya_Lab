@@ -11,6 +11,8 @@ import (
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 )
 
+//go:generate go tool mockgen -source usecase.go -destination mocks_test.go -package position
+
 type repository interface {
 	GetForUpdate(context.Context, uuid.UUID) (trip.Trip, error)
 	GetByID(context.Context, uuid.UUID) (trip.Trip, error)

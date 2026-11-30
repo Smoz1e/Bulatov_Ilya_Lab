@@ -10,41 +10,92 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
 
+	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/infra/telemetry"
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
+
+func TestFullQueueRecordsBothDroppedCounters(t *testing.T) {
+	reader := metric.NewManualReader()
+	provider := metric.NewMeterProvider(metric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() { otel.SetMeterProvider(previous); _ = provider.Shutdown(context.Background()) })
+	metrics, err := telemetry.NewMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(1)
+	queue.Enqueue(Task{TripID: uuid.New()})
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: uuid.New()}}, scanned: make(chan struct{}, 1)}
+	pool := NewPool(scanner.mock(t), nil, queue, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, time.Minute, time.Second, 1)
+	pool.scanOnce()
+	var output metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &output); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int64{}
+	for _, scope := range output.ScopeMetrics {
+		for _, item := range scope.Metrics {
+			if sum, ok := item.Data.(metricdata.Sum[int64]); ok {
+				for _, point := range sum.DataPoints {
+					if result, ok := point.Attributes.Value("result"); ok && result.AsString() == "dropped" {
+						counts[item.Name] += point.Value
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{"tripgo.stale_checks", "tripgo.position_requests"} {
+		if counts[name] != 1 {
+			t.Errorf("%s dropped = %d, want 1", name, counts[name])
+		}
+	}
+}
 
 type fakeTicker struct{ ticks chan time.Time }
 
 func (ticker *fakeTicker) C() <-chan time.Time { return ticker.ticks }
 func (*fakeTicker) Stop()                      {}
 
-type fakeScanner struct {
+type scannerFixture struct {
 	trips    []model.StaleTrip
 	scanned  chan struct{}
 	notStale bool
 }
 
-func (scanner *fakeScanner) StaleTrips(context.Context, time.Duration) ([]model.StaleTrip, error) {
+func (scanner *scannerFixture) scan(context.Context, time.Duration) ([]model.StaleTrip, error) {
 	scanner.scanned <- struct{}{}
 	return scanner.trips, nil
 }
 
-func (scanner *fakeScanner) IsStale(context.Context, uuid.UUID, time.Duration) (bool, error) {
+func (scanner *scannerFixture) isStale(context.Context, uuid.UUID, time.Duration) (bool, error) {
 	return !scanner.notStale, nil
 }
 
-type fakePush struct {
+func (scanner *scannerFixture) mock(t *testing.T) *Mockscanner {
+	t.Helper()
+	value := NewMockscanner(gomock.NewController(t))
+	value.EXPECT().StaleTrips(gomock.Any(), gomock.Any()).DoAndReturn(scanner.scan).AnyTimes()
+	value.EXPECT().IsStale(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(scanner.isStale).AnyTimes()
+	return value
+}
+
+type pushFixture struct {
 	calls   chan uuid.UUID
 	release chan struct{}
 	fail    bool
 	mu      sync.Mutex
 }
 
-func (push *fakePush) RequestPosition(ctx context.Context, trip, _ uuid.UUID) error {
+func (push *pushFixture) request(ctx context.Context, trip, _ uuid.UUID) error {
 	push.calls <- trip
 	if push.release != nil {
 		select {
@@ -62,6 +113,13 @@ func (push *fakePush) RequestPosition(ctx context.Context, trip, _ uuid.UUID) er
 	return nil
 }
 
+func (push *pushFixture) mock(t *testing.T) *MockpushGateway {
+	t.Helper()
+	value := NewMockpushGateway(gomock.NewController(t))
+	value.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(push.request).AnyTimes()
+	return value
+}
+
 type fakeMetrics struct {
 	stale    chan EnqueueResult
 	finished chan string
@@ -76,11 +134,11 @@ func (m *fakeMetrics) PositionRequest(_ context.Context, result string, _ float6
 
 func TestPoolProcessesAfterPushFailure(t *testing.T) {
 	ids := []uuid.UUID{uuid.New(), uuid.New()}
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: ids[0]}, {TripID: ids[1]}}, scanned: make(chan struct{}, 1)}
-	push := &fakePush{calls: make(chan uuid.UUID, 2), fail: true}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: ids[0]}, {TripID: ids[1]}}, scanned: make(chan struct{}, 1)}
+	push := &pushFixture{calls: make(chan uuid.UUID, 2), fail: true}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, 2), finished: make(chan string, 2)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
-	pool := NewPool(scanner, push, NewQueue(2), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(2), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	<-scanner.scanned
@@ -100,11 +158,11 @@ func TestPoolProcessesAfterPushFailure(t *testing.T) {
 
 func TestPoolDrainsQueuedTasksOnStop(t *testing.T) {
 	ids := []uuid.UUID{uuid.New(), uuid.New()}
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: ids[0]}, {TripID: ids[1]}}, scanned: make(chan struct{}, 1)}
-	push := &fakePush{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: ids[0]}, {TripID: ids[1]}}, scanned: make(chan struct{}, 1)}
+	push := &pushFixture{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, 2), finished: make(chan string, 2)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
-	pool := NewPool(scanner, push, NewQueue(2), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(2), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	<-push.calls
@@ -125,12 +183,12 @@ func TestPoolDrainsQueuedTasksOnStop(t *testing.T) {
 
 func TestCoordinateCancelsWaitingTask(t *testing.T) {
 	first, second := uuid.New(), uuid.New()
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: first}, {TripID: second}}, scanned: make(chan struct{}, 1)}
-	push := &fakePush{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: first}, {TripID: second}}, scanned: make(chan struct{}, 1)}
+	push := &pushFixture{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, 2), finished: make(chan string, 2)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
 	queue := NewQueue(2)
-	pool := NewPool(scanner, push, queue, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), queue, metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	if got := <-push.calls; got != first {
@@ -160,14 +218,14 @@ func TestCoordinateCancelsWaitingTask(t *testing.T) {
 
 func TestPoolUsesConfiguredNumberOfWorkers(t *testing.T) {
 	const workers = 3
-	scanner := &fakeScanner{scanned: make(chan struct{}, 1)}
+	scanner := &scannerFixture{scanned: make(chan struct{}, 1)}
 	for range workers {
 		scanner.trips = append(scanner.trips, model.StaleTrip{TripID: uuid.New()})
 	}
-	push := &fakePush{calls: make(chan uuid.UUID, workers), release: make(chan struct{})}
+	push := &pushFixture{calls: make(chan uuid.UUID, workers), release: make(chan struct{})}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, workers), finished: make(chan string, workers)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
-	pool := NewPool(scanner, push, NewQueue(workers), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, 5*time.Second, workers)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(workers), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, 5*time.Second, workers)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	for range workers {
@@ -182,11 +240,11 @@ func TestPoolUsesConfiguredNumberOfWorkers(t *testing.T) {
 }
 
 func TestPoolDoesNotRequestPositionForFreshTrip(t *testing.T) {
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: uuid.New()}}, scanned: make(chan struct{}, 1), notStale: true}
-	push := &fakePush{calls: make(chan uuid.UUID, 1)}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: uuid.New()}}, scanned: make(chan struct{}, 1), notStale: true}
+	push := &pushFixture{calls: make(chan uuid.UUID, 1)}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, 1), finished: make(chan string, 1)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
-	pool := NewPool(scanner, push, NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	if got := <-metrics.finished; got != "cancelled" {
@@ -206,11 +264,11 @@ func TestPoolDoesNotRequestPositionForFreshTrip(t *testing.T) {
 
 func TestSecondTickDoesNotDuplicateInFlightTrip(t *testing.T) {
 	id := uuid.New()
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: id}}, scanned: make(chan struct{}, 2)}
-	push := &fakePush{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: id}}, scanned: make(chan struct{}, 2)}
+	push := &pushFixture{calls: make(chan uuid.UUID, 2), release: make(chan struct{})}
 	metrics := &fakeMetrics{stale: make(chan EnqueueResult, 2), finished: make(chan string, 2)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 2)}
-	pool := NewPool(scanner, push, NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, 5*time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, 5*time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	<-push.calls
@@ -246,11 +304,11 @@ func (*orderedMetrics) WorkerChange(context.Context, int64)              {}
 func (*orderedMetrics) PositionRequest(context.Context, string, float64) {}
 
 func TestQueueMetricIncrementsBeforeWorkerRemovesTask(t *testing.T) {
-	scanner := &fakeScanner{trips: []model.StaleTrip{{TripID: uuid.New()}}, scanned: make(chan struct{}, 1)}
-	push := &fakePush{calls: make(chan uuid.UUID, 1)}
+	scanner := &scannerFixture{trips: []model.StaleTrip{{TripID: uuid.New()}}, scanned: make(chan struct{}, 1)}
+	push := &pushFixture{calls: make(chan uuid.UUID, 1)}
 	metrics := &orderedMetrics{entered: make(chan struct{}), release: make(chan struct{}), changes: make(chan int64, 2)}
 	ticker := &fakeTicker{ticks: make(chan time.Time, 1)}
-	pool := NewPool(scanner, push, NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
+	pool := NewPool(scanner.mock(t), push.mock(t), NewQueue(1), metrics, slog.New(slog.NewTextHandler(io.Discard, nil)), ticker, time.Minute, time.Second, 1)
 	pool.Start()
 	ticker.ticks <- time.Now()
 	<-metrics.entered

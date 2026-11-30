@@ -7,76 +7,49 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/mock/gomock"
 
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/domain/trip"
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 )
 
-type fakeRepo struct {
-	value trip.Trip
-	saved int
-}
-
-func (repo *fakeRepo) GetForUpdate(context.Context, uuid.UUID) (trip.Trip, error) {
-	return repo.value, nil
-}
-
-func (repo *fakeRepo) GetByID(context.Context, uuid.UUID) (trip.Trip, error) { return repo.value, nil }
-
-func (repo *fakeRepo) SavePosition(_ context.Context, p model.Position) (model.Position, error) {
-	repo.saved++
-	p.ID = 42
-	return p, nil
-}
-
-func (repo *fakeRepo) ListPositions(context.Context, uuid.UUID) ([]model.Position, error) {
-	return []model.Position{}, nil
-}
-
-type fakeTx struct{ err error }
-
-func (tx fakeTx) Do(ctx context.Context, fn func(context.Context) error) error {
-	if err := fn(ctx); err != nil {
-		return err
-	}
-	return tx.err
-}
-
-type fakeCancel struct{ calls int }
-
-func (c *fakeCancel) Cancel(uuid.UUID) { c.calls++ }
-
-type fakeMetrics struct{ saved int }
-
-func (m *fakeMetrics) PositionSaved(context.Context) { m.saved++ }
-
 func TestSavePositionRequiresActiveTrip(t *testing.T) {
-	repo := &fakeRepo{value: trip.Trip{Status: trip.StatusCompleted}}
-	cancellation := &fakeCancel{}
-	metrics := &fakeMetrics{}
-	usecase := New(repo, fakeTx{}, cancellation, metrics, time.Now)
-	_, err := usecase.Save(context.Background(), model.Position{TripID: uuid.New(), RecordedAt: time.Now()})
-	if !errors.Is(err, trip.ErrTripCompleted) || repo.saved != 0 || cancellation.calls != 0 {
-		t.Fatalf("error=%v saved=%d cancelled=%d", err, repo.saved, cancellation.calls)
+	ctrl := gomock.NewController(t)
+	repo, tx := NewMockrepository(ctrl), NewMocktransactionManager(ctrl)
+	cancel, metrics := NewMockcanceller(ctrl), NewMockmetrics(ctrl)
+	id := uuid.New()
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) })
+	repo.EXPECT().GetForUpdate(gomock.Any(), id).Return(trip.Trip{Status: trip.StatusCompleted}, nil)
+	_, err := New(repo, tx, cancel, metrics, time.Now).Save(context.Background(), model.Position{TripID: id, RecordedAt: time.Now()})
+	if !errors.Is(err, trip.ErrTripCompleted) {
+		t.Fatalf("error = %v", err)
 	}
 }
 
 func TestSavePositionCancelsOnlyAfterCommit(t *testing.T) {
-	repo := &fakeRepo{value: trip.Trip{Status: trip.StatusActive}}
-	cancellation := &fakeCancel{}
-	metrics := &fakeMetrics{}
+	ctrl := gomock.NewController(t)
+	repo, tx := NewMockrepository(ctrl), NewMocktransactionManager(ctrl)
+	cancel, metrics := NewMockcanceller(ctrl), NewMockmetrics(ctrl)
+	id := uuid.New()
 	failure := errors.New("commit failed")
-	usecase := New(repo, fakeTx{err: failure}, cancellation, metrics, time.Now)
-	_, err := usecase.Save(context.Background(), model.Position{TripID: uuid.New(), RecordedAt: time.Now()})
-	if !errors.Is(err, failure) || cancellation.calls != 0 || metrics.saved != 0 {
-		t.Fatalf("error=%v cancelled=%d metrics=%d", err, cancellation.calls, metrics.saved)
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+		if err := fn(ctx); err != nil {
+			return err
+		}
+		return failure
+	})
+	repo.EXPECT().GetForUpdate(gomock.Any(), id).Return(trip.Trip{Status: trip.StatusActive}, nil)
+	repo.EXPECT().SavePosition(gomock.Any(), gomock.Any()).Return(model.Position{ID: 42}, nil)
+	_, err := New(repo, tx, cancel, metrics, time.Now).Save(context.Background(), model.Position{TripID: id, RecordedAt: time.Now()})
+	if !errors.Is(err, failure) {
+		t.Fatalf("error = %v", err)
 	}
 }
 
 func TestSaveRejectsInvalidCoordinatesAndFutureTimestamp(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	repo := &fakeRepo{value: trip.Trip{Status: trip.StatusActive}}
-	usecase := New(repo, fakeTx{}, &fakeCancel{}, &fakeMetrics{}, func() time.Time { return now })
+	ctrl := gomock.NewController(t)
+	usecase := New(NewMockrepository(ctrl), NewMocktransactionManager(ctrl), NewMockcanceller(ctrl), NewMockmetrics(ctrl), func() time.Time { return now })
 	for _, p := range []model.Position{
 		{TripID: uuid.New(), Coordinates: model.Coordinates{Latitude: 91}, RecordedAt: now},
 		{TripID: uuid.New(), Coordinates: model.Coordinates{Longitude: -181}, RecordedAt: now},
@@ -88,18 +61,23 @@ func TestSaveRejectsInvalidCoordinatesAndFutureTimestamp(t *testing.T) {
 			t.Errorf("position %#v: got %v", p, err)
 		}
 	}
-	if repo.saved != 0 {
-		t.Fatalf("invalid coordinates were saved: %d", repo.saved)
-	}
 }
 
 func TestSavePositionCancelsQueueAfterSuccess(t *testing.T) {
-	repo := &fakeRepo{value: trip.Trip{Status: trip.StatusActive}}
-	cancellation := &fakeCancel{}
-	metrics := &fakeMetrics{}
-	usecase := New(repo, fakeTx{}, cancellation, metrics, time.Now)
-	saved, err := usecase.Save(context.Background(), model.Position{TripID: uuid.New(), RecordedAt: time.Now()})
-	if err != nil || saved.ID != 42 || repo.saved != 1 || cancellation.calls != 1 || metrics.saved != 1 {
-		t.Fatalf("error=%v saved=%d cancelled=%d metrics=%d", err, repo.saved, cancellation.calls, metrics.saved)
+	ctrl := gomock.NewController(t)
+	repo, tx := NewMockrepository(ctrl), NewMocktransactionManager(ctrl)
+	cancel, metrics := NewMockcanceller(ctrl), NewMockmetrics(ctrl)
+	id := uuid.New()
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) })
+	repo.EXPECT().GetForUpdate(gomock.Any(), id).Return(trip.Trip{Status: trip.StatusActive}, nil)
+	repo.EXPECT().SavePosition(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, value model.Position) (model.Position, error) {
+		value.ID = 42
+		return value, nil
+	})
+	cancel.EXPECT().Cancel(id)
+	metrics.EXPECT().PositionSaved(gomock.Any())
+	saved, err := New(repo, tx, cancel, metrics, time.Now).Save(context.Background(), model.Position{TripID: id, RecordedAt: time.Now()})
+	if err != nil || saved.ID != 42 {
+		t.Fatalf("error=%v saved=%v", err, saved)
 	}
 }

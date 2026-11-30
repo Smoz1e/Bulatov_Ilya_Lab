@@ -14,6 +14,8 @@ import (
 	"github.com/Smoz1e/Bulatov_Ilya_Lab/internal/model"
 )
 
+//go:generate go tool mockgen -source pool.go -destination mocks_test.go -package positions
+
 type scanner interface {
 	StaleTrips(context.Context, time.Duration) ([]model.StaleTrip, error)
 	IsStale(context.Context, uuid.UUID, time.Duration) (bool, error)
@@ -107,6 +109,7 @@ func (pool *Pool) scanOnce() {
 		result := pool.queue.enqueue(Task{TripID: trip.TripID, DriverID: trip.DriverID, Span: span.SpanContext()}, func() { pool.metrics.QueueChange(ctx, 1) })
 		pool.metrics.StaleCheck(ctx, string(result))
 		if result == Dropped {
+			pool.metrics.PositionRequest(ctx, "dropped", 0)
 			pool.logger.WarnContext(ctx, "position queue full", "trip_id", trip.TripID)
 		}
 	}
