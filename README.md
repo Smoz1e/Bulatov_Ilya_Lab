@@ -1,16 +1,17 @@
 # Trip Service
 
-Сервис управления поездками. Выполнен в рамках лабораторных работ 1–3 курса Go.
+Сервис управления поездками. Выполнен в рамках лабораторных работ 1–4 курса Go.
 
 ## Требования
 
 - Go 1.27 или новее;
 - Docker Desktop;
+- `protoc` для генерации protobuf;
 - `tripgoctl`, доступный в `PATH`.
 
 ## Запуск
 
-1. Поднять локальное окружение с PostgreSQL:
+1. Поднять локальное окружение с PostgreSQL, Push Service и Redpanda:
 
    ```bash
    tripgoctl cluster start
@@ -34,11 +35,11 @@
 
 | Команда | Назначение |
 | --- | --- |
-| `make generate` | сгенерировать код из OpenAPI-контракта |
+| `make generate` | сгенерировать код из OpenAPI и protobuf |
 | `make migrate` | применить миграции PostgreSQL |
 | `make run` | запустить сервис |
 | `make test` | запустить тесты с race detector |
-| `make test-integration` | запустить интеграционные тесты PostgreSQL |
+| `make test-integration` | запустить интеграционные тесты PostgreSQL и Kafka |
 | `make lint` | проверить код конфигурацией курса |
 
 Дополнительно проект можно собрать командой:
@@ -52,6 +53,12 @@ go build ./...
 | Переменная | Назначение |
 | --- | --- |
 | `HTTP_ADDR` | адрес HTTP-сервера |
+| `GRPC_ADDR` | адрес gRPC-сервера |
+| `BROKER_BROKERS` | адреса брокеров через запятую |
+| `TRIP_EVENTS_TOPIC` | топик событий поездок |
+| `TRIP_COMMANDS_TOPIC` | топик команд создания поездок |
+| `TRIP_COMMANDS_DLQ_TOPIC` | топик необработанных команд |
+| `CONSUMER_GROUP` | группа потребителей |
 | `LOG_LEVEL` | уровень логирования |
 | `SHUTDOWN_TIMEOUT` | максимальное время graceful shutdown |
 | `HTTP_READ_TIMEOUT` | таймаут чтения запроса |
@@ -73,7 +80,7 @@ go build ./...
 | `POSITION_STALE_AFTER` | время без координат до опроса, по умолчанию 60s |
 | `POSITION_WORKERS` | число воркеров, по умолчанию 4 |
 | `POSITION_QUEUE_SIZE` | размер очереди, по умолчанию 100 |
-| `PUSH_HTTP_URL` | адрес Push Service из окружения |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service из окружения |
 | `PUSH_REQUEST_TIMEOUT` | таймаут запроса к Push Service, по умолчанию 1s |
 
 Пример безопасных значений находится в `.env.example`. Локальный `.env` не
@@ -198,3 +205,39 @@ Prometheus.
 Метрики опроса: `tripgo.stale_checks`, `tripgo.position_requests.queue.size`,
 `tripgo.position_requests.workers.active`, `tripgo.position_requests`,
 `tripgo.position_requests.duration` и `tripgo.positions.saved`.
+
+## gRPC и сообщения
+
+Сервис принимает gRPC-запросы на `GRPC_ADDR`. Доступны методы `CreateTrip`,
+`GetTrip`, `FinishTrip`, `AddPosition` и `ListPositions`. Для изучения API
+включены reflection и gRPC health check. Push Service вызывается по gRPC;
+адрес задаётся в `PUSH_GRPC_ADDR`, таймаут — в `PUSH_REQUEST_TIMEOUT`.
+
+| Ошибка | Код gRPC |
+| --- | --- |
+| Ошибка валидации | `INVALID_ARGUMENT` |
+| Поездка не найдена | `NOT_FOUND` |
+| Поездка завершена | `FAILED_PRECONDITION` |
+| Водитель занят | `ALREADY_EXISTS` |
+| Внутренняя ошибка | `INTERNAL` |
+
+После завершения поездки сервис публикует JSON-событие в `trip.events.v1`.
+Ключ сообщения — `trip_id`, заголовки — `event_type`, `event_id` и
+`content-type`. Идентификатор события в заголовке совпадает с идентификатором
+в теле.
+
+Команды создания поездки поступают в `trip.commands.v1` с ключом `driver_id`.
+Группа потребителей по умолчанию — `trip-service`. `command_id` хранится в
+`processed_commands`; запись и создание поездки выполняются в одной транзакции.
+Повторная команда не создаёт вторую поездку. Сообщения из одной партиции
+обрабатываются по порядку, разные партиции — параллельно.
+
+Некорректная или не обработанная команда отправляется в `trip.commands.v1.dlq`
+без изменения тела. В заголовках сохраняются причина, текст ошибки, исходный
+топик, партиция, смещение и время. Смещение исходного сообщения подтверждается
+после обработки или успешной отправки в DLQ.
+
+Публикация события выполняется после фиксации завершения поездки в базе. Если
+сервис остановится между фиксацией и отправкой или брокер будет недоступен,
+событие может потеряться. Ошибка публикации записывается в лог и метрику, ответ
+клиенту об успешном завершении поездки сохраняется.
