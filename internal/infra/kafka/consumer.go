@@ -31,6 +31,8 @@ type Consumer struct {
 	topic           string
 	group           string
 	stop            context.CancelFunc
+	workContext     context.Context
+	stopWork        context.CancelFunc
 	done            chan struct{}
 }
 
@@ -44,6 +46,7 @@ func NewConsumer(brokers []string, topic, dlq, group string, handler commandHand
 func (c *Consumer) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.stop = cancel
+	c.workContext, c.stopWork = context.WithCancel(context.Background())
 	go c.run(ctx)
 }
 
@@ -109,12 +112,16 @@ func (c *Consumer) consume(ctx context.Context) {
 				}
 			}()
 		}
-		ch <- msg
+		select {
+		case ch <- msg:
+		case <-session.Done():
+			return
+		}
 	}
 }
 
 func (c *Consumer) handle(msg kafka.Message) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(c.workContext, 15*time.Second)
 	defer cancel()
 	carrier := propagation.MapCarrier{}
 	for _, header := range msg.Headers {
@@ -157,8 +164,10 @@ func (c *Consumer) Stop(ctx context.Context) error {
 	c.stop()
 	select {
 	case <-c.done:
+		c.stopWork()
 		return nil
 	case <-ctx.Done():
+		c.stopWork()
 		return fmt.Errorf("stop consumer: %w", ctx.Err())
 	}
 }
