@@ -2,6 +2,7 @@ package trip_test
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -29,6 +30,28 @@ func TestTripFinishCompletesActiveTrip(t *testing.T) {
 	}
 	if value.FinishedAt == nil || !value.FinishedAt.Equal(finishedAt) {
 		t.Errorf("FinishedAt = %v, want %v", value.FinishedAt, finishedAt)
+	}
+}
+
+func TestNewRejectsNaNCoordinates(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(*model.CreateTripInput)
+	}{
+		{"start latitude", func(v *model.CreateTripInput) { v.StartPoint.Latitude = math.NaN() }},
+		{"start longitude", func(v *model.CreateTripInput) { v.StartPoint.Longitude = math.NaN() }},
+		{"end latitude", func(v *model.CreateTripInput) { v.EndPoint.Latitude = math.NaN() }},
+		{"end longitude", func(v *model.CreateTripInput) { v.EndPoint.Longitude = math.NaN() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := validInput()
+			tc.set(&input)
+			var validation *trip.ValidationError
+			if _, err := trip.New(uuid.New(), input, time.Now()); !errors.As(err, &validation) {
+				t.Fatalf("expected validation error, got %v", err)
+			}
+		})
 	}
 }
 
