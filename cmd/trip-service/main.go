@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -46,7 +47,12 @@ func run(ctx context.Context) (err error) {
 		}
 	}()
 
-	serveErrors := make(chan error, 1)
+	listener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen gRPC: %w", err)
+	}
+	serveErrors := make(chan error, 2)
+	go func() { serveErrors <- application.GRPC.Serve(listener) }()
 	go func() {
 		serveErrors <- application.Server.ListenAndServe()
 	}()

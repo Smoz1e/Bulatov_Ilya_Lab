@@ -10,6 +10,12 @@ import (
 
 type Config struct {
 	HTTPAddr              string
+	GRPCAddr              string
+	BrokerBrokers         string
+	EventsTopic           string
+	CommandsTopic         string
+	DLQTopic              string
+	ConsumerGroup         string
 	HTTPReadTimeout       time.Duration
 	HTTPReadHeaderTimeout time.Duration
 	HTTPWriteTimeout      time.Duration
@@ -27,6 +33,7 @@ type PositionConfig struct {
 	Workers        int
 	QueueSize      int
 	PushURL        string
+	PushGRPCAddr   string
 	RequestTimeout time.Duration
 }
 
@@ -54,6 +61,13 @@ func Load() (Config, error) {
 	if cfg.HTTPAddr, err = required("HTTP_ADDR"); err != nil {
 		return Config{}, err
 	}
+	cfg.GRPCAddr = envOrDefault("GRPC_ADDR", ":9091")
+	cfg.Position.PushGRPCAddr = envOrDefault("PUSH_GRPC_ADDR", "localhost:8091")
+	cfg.BrokerBrokers = envOrDefault("BROKER_BROKERS", "localhost:9092")
+	cfg.EventsTopic = envOrDefault("TRIP_EVENTS_TOPIC", "trip.events.v1")
+	cfg.CommandsTopic = envOrDefault("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	cfg.DLQTopic = envOrDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	cfg.ConsumerGroup = envOrDefault("CONSUMER_GROUP", "trip-service")
 
 	if cfg.HTTPReadTimeout, err = durationOrDefault("HTTP_READ_TIMEOUT", 5*time.Second); err != nil {
 		return Config{}, err
@@ -138,14 +152,19 @@ func Load() (Config, error) {
 	if cfg.Position.QueueSize, err = intOrDefault("POSITION_QUEUE_SIZE", 100); err != nil {
 		return Config{}, err
 	}
-	if cfg.Position.PushURL, err = required("PUSH_HTTP_URL"); err != nil {
-		return Config{}, err
-	}
+	cfg.Position.PushURL = os.Getenv("PUSH_HTTP_URL")
 	if cfg.Position.RequestTimeout, err = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
 		return Config{}, err
 	}
 
 	return cfg, nil
+}
+
+func envOrDefault(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func required(key string) (string, error) {
