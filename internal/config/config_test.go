@@ -69,7 +69,6 @@ func setRequiredEnvironment(t *testing.T) {
 
 func setEnvironmentWithoutHTTPTimeouts(t *testing.T) {
 	t.Helper()
-	t.Setenv("PUSH_HTTP_URL", "http://localhost:8090")
 	t.Setenv("HTTP_ADDR", ":8080")
 	t.Setenv("LOG_LEVEL", "info")
 	t.Setenv("SHUTDOWN_TIMEOUT", "10s")

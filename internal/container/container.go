@@ -101,6 +101,7 @@ func New(ctx context.Context, cfg config.Config) (*Application, error) {
 		positions.NewTicker(cfg.Position.CheckInterval), cfg.Position.StaleAfter, cfg.Position.RequestTimeout, cfg.Position.Workers)
 	position := positionusecase.New(repository, transactionManager, queue, metrics, time.Now)
 	server := triphttp.NewServer(createTrip, getTrip, finishTrip, pool, cfg.Database.QueryTimeout)
+	server.SetFinishTimeout(cfg.HTTPWriteTimeout)
 	server.SetPositions(position)
 	grpcServer := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler()), grpc.UnaryInterceptor(observability.Server(logger)))
 	tripv1.RegisterTripServiceServer(grpcServer, tripgrpc.New(createTrip, getTrip, finishTrip, position))
@@ -142,13 +143,6 @@ func New(ctx context.Context, cfg config.Config) (*Application, error) {
 }
 
 func (application *Application) Close(ctx context.Context) error {
-	grpcStopped := make(chan struct{})
-	go func() { application.GRPC.GracefulStop(); close(grpcStopped) }()
-	select {
-	case <-grpcStopped:
-	case <-ctx.Done():
-		application.GRPC.Stop()
-	}
 	consumerErr := application.consumer.Stop(ctx)
 	workerErr := application.positions.Stop(ctx)
 	application.push.Close()

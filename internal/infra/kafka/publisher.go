@@ -61,7 +61,9 @@ func (p *Publisher) Publish(ctx context.Context, t domain.Trip) error {
 	for key, value := range carrier {
 		headers = append(headers, kafka.Header{Key: key, Value: []byte(value)})
 	}
-	err = p.writer.WriteMessages(ctx, kafka.Message{Key: []byte(event.TripID), Value: body, Headers: headers})
+	publishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err = p.writer.WriteMessages(publishCtx, kafka.Message{Key: []byte(event.TripID), Value: body, Headers: headers})
 	result := "ok"
 	if err != nil {
 		result = "error"

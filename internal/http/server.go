@@ -39,12 +39,13 @@ type positionUsecase interface {
 
 type Server struct {
 	api.Unimplemented
-	create       *createhandler.Handler
-	get          *gethandler.Handler
-	finish       *finishhandler.Handler
-	position     *positionhandler.Handler
-	pinger       pinger
-	queryTimeout time.Duration
+	create        *createhandler.Handler
+	get           *gethandler.Handler
+	finish        *finishhandler.Handler
+	position      *positionhandler.Handler
+	pinger        pinger
+	queryTimeout  time.Duration
+	finishTimeout time.Duration
 }
 
 func NewServer(
@@ -72,7 +73,16 @@ func (server *Server) GetTrip(w http.ResponseWriter, r *http.Request, id api.Tri
 }
 
 func (server *Server) FinishTrip(w http.ResponseWriter, r *http.Request, id api.TripId) {
+	if server.finishTimeout > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), server.finishTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	server.finish.FinishTrip(w, r, id)
+}
+
+func (server *Server) SetFinishTimeout(timeout time.Duration) {
+	server.finishTimeout = timeout - timeout/5
 }
 
 func (server *Server) SetPositions(usecase positionUsecase) {

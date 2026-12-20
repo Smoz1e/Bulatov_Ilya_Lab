@@ -43,3 +43,27 @@ func TestCompletedEvent(t *testing.T) {
 		t.Fatalf("event=%v headers=%v", event, headers)
 	}
 }
+
+type blockingWriter struct{}
+
+func (*blockingWriter) WriteMessages(ctx context.Context, _ ...kafka.Message) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (*blockingWriter) Close() error { return nil }
+
+func TestPublishStopsWaitingForUnavailableBroker(t *testing.T) {
+	publisher := NewPublisher([]string{"localhost:9092"}, "events")
+	publisher.writer = &blockingWriter{}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := publisher.Publish(ctx, domain.Trip{ID: uuid.New()})
+	if err == nil {
+		t.Fatal("expected publish failure")
+	}
+	if elapsed := time.Since(started); elapsed >= 5*time.Second {
+		t.Fatalf("publish took %s", elapsed)
+	}
+}
