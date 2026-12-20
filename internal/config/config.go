@@ -32,7 +32,6 @@ type PositionConfig struct {
 	StaleAfter     time.Duration
 	Workers        int
 	QueueSize      int
-	PushURL        string
 	PushGRPCAddr   string
 	RequestTimeout time.Duration
 }
@@ -152,7 +151,6 @@ func Load() (Config, error) {
 	if cfg.Position.QueueSize, err = intOrDefault("POSITION_QUEUE_SIZE", 100); err != nil {
 		return Config{}, err
 	}
-	cfg.Position.PushURL = os.Getenv("PUSH_HTTP_URL")
 	if cfg.Position.RequestTimeout, err = durationOrDefault("PUSH_REQUEST_TIMEOUT", time.Second); err != nil {
 		return Config{}, err
 	}
