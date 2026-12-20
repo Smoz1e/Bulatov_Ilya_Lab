@@ -36,11 +36,21 @@ func run(ctx context.Context) (err error) {
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+		grpcStopped := make(chan struct{})
+		go func() {
+			application.GRPC.GracefulStop()
+			close(grpcStopped)
+		}()
 		if shutdownErr := application.Server.Shutdown(shutdownCtx); shutdownErr != nil {
 			err = errors.Join(err, fmt.Errorf("shutdown HTTP server: %w", shutdownErr))
 			if closeErr := application.Server.Close(); closeErr != nil {
 				err = errors.Join(err, fmt.Errorf("close HTTP server: %w", closeErr))
 			}
+		}
+		select {
+		case <-grpcStopped:
+		case <-shutdownCtx.Done():
+			application.GRPC.Stop()
 		}
 		if closeErr := application.Close(shutdownCtx); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close application: %w", closeErr))

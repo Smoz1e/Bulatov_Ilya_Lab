@@ -142,13 +142,6 @@ func New(ctx context.Context, cfg config.Config) (*Application, error) {
 }
 
 func (application *Application) Close(ctx context.Context) error {
-	grpcStopped := make(chan struct{})
-	go func() { application.GRPC.GracefulStop(); close(grpcStopped) }()
-	select {
-	case <-grpcStopped:
-	case <-ctx.Done():
-		application.GRPC.Stop()
-	}
 	consumerErr := application.consumer.Stop(ctx)
 	workerErr := application.positions.Stop(ctx)
 	application.push.Close()

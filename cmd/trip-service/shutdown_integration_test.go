@@ -17,6 +17,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	tripv1 "github.com/Smoz1e/Bulatov_Ilya_Lab/internal/generated/trip/v1"
 )
 
 func TestShutdownWhilePositionWaitsForDatabaseLock(t *testing.T) {
@@ -49,16 +53,22 @@ func TestShutdownWhilePositionWaitsForDatabaseLock(t *testing.T) {
 	}
 	address := listener.Addr().String()
 	_ = listener.Close()
+	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcAddress := grpcListener.Addr().String()
+	_ = grpcListener.Close()
 	service := exec.Command(binary)
 	service.Env = append(os.Environ(),
-		"HTTP_ADDR="+address, "LOG_LEVEL=info", "SHUTDOWN_TIMEOUT=250ms",
+		"HTTP_ADDR="+address, "GRPC_ADDR="+grpcAddress, "LOG_LEVEL=info", "SHUTDOWN_TIMEOUT=250ms",
 		"DATABASE_URL="+databaseURL, "DATABASE_MAX_CONNS=10", "DATABASE_MIN_CONNS=0",
 		"DATABASE_MAX_CONN_LIFETIME=30m", "DATABASE_CONNECT_TIMEOUT=5s", "DATABASE_QUERY_TIMEOUT=10s",
 		"HTTP_READ_TIMEOUT=5s", "HTTP_READ_HEADER_TIMEOUT=2s", "HTTP_WRITE_TIMEOUT=10s", "HTTP_IDLE_TIMEOUT=60s",
 		"OTEL_SERVICE_NAME=trip-service", "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf", "OTEL_RESOURCE_ATTRIBUTES=service.namespace=tripgo",
 		"OTEL_TRACES_SAMPLER=parentbased_always_on", "POSITION_CHECK_INTERVAL=30s", "POSITION_STALE_AFTER=60s",
-		"POSITION_WORKERS=1", "POSITION_QUEUE_SIZE=10", "PUSH_HTTP_URL=http://127.0.0.1:18090", "PUSH_REQUEST_TIMEOUT=1s")
+		"POSITION_WORKERS=1", "POSITION_QUEUE_SIZE=10", "PUSH_REQUEST_TIMEOUT=1s")
 	service.Stdout, service.Stderr = io.Discard, io.Discard
 	if err := service.Start(); err != nil {
 		t.Fatal(err)
@@ -118,9 +128,28 @@ func TestShutdownWhilePositionWaitsForDatabaseLock(t *testing.T) {
 	if !blocked {
 		t.Fatal("position request did not wait for database lock")
 	}
+	grpcConn, err := grpc.NewClient(grpcAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grpcConn.Close()
+	grpcClient := tripv1.NewTripServiceClient(grpcConn)
+	requestCtx, requestCancel := context.WithTimeout(context.Background(), time.Second)
+	_, err = grpcClient.GetTrip(requestCtx, &tripv1.GetTripRequest{TripId: id.String()})
+	requestCancel()
+	if err != nil {
+		t.Fatalf("gRPC is not ready: %v", err)
+	}
 	start := time.Now()
 	if err := service.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	requestCtx, requestCancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = grpcClient.GetTrip(requestCtx, &tripv1.GetTripRequest{TripId: id.String()})
+	requestCancel()
+	if err == nil {
+		t.Error("gRPC accepted a request during shutdown")
 	}
 	select {
 	case err := <-exited:
