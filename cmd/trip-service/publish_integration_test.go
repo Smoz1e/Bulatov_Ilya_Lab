@@ -19,6 +19,13 @@ import (
 )
 
 func TestFinishReturnsSuccessWhenKafkaUnavailable(t *testing.T) {
+	for _, timeout := range []string{"1s", "10s"} {
+		t.Run(timeout, func(t *testing.T) { testFinishWithoutKafka(t, timeout) })
+	}
+}
+
+func testFinishWithoutKafka(t *testing.T, writeTimeout string) {
+	t.Helper()
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("DATABASE_URL is not set")
@@ -38,6 +45,21 @@ func TestFinishReturnsSuccessWhenKafkaUnavailable(t *testing.T) {
 	}
 	defer func() { _, _ = pool.Exec(context.Background(), "DELETE FROM trips WHERE id=$1", id) }()
 
+	broker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	go func() {
+		for {
+			conn, err := broker.Accept()
+			if err != nil {
+				return
+			}
+			go func() { <-ctx.Done(); _ = conn.Close() }()
+		}
+	}()
+
 	binary := filepath.Join(t.TempDir(), "trip-service")
 	if output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
@@ -49,7 +71,7 @@ func TestFinishReturnsSuccessWhenKafkaUnavailable(t *testing.T) {
 	address := listener.Addr().String()
 	_ = listener.Close()
 	service := exec.Command(binary)
-	service.Env = append(os.Environ(), "HTTP_ADDR="+address, "GRPC_ADDR=127.0.0.1:0", "BROKER_BROKERS=127.0.0.1:1", "HTTP_WRITE_TIMEOUT=10s")
+	service.Env = append(os.Environ(), "HTTP_ADDR="+address, "GRPC_ADDR=127.0.0.1:0", "BROKER_BROKERS="+broker.Addr().String(), "HTTP_WRITE_TIMEOUT="+writeTimeout)
 	service.Stdout, service.Stderr = io.Discard, io.Discard
 	if err := service.Start(); err != nil {
 		t.Fatal(err)

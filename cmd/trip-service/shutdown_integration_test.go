@@ -18,7 +18,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	tripv1 "github.com/Smoz1e/Bulatov_Ilya_Lab/internal/generated/trip/v1"
 )
@@ -144,12 +146,18 @@ func TestShutdownWhilePositionWaitsForDatabaseLock(t *testing.T) {
 	if err := service.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
-	requestCtx, requestCancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
-	_, err = grpcClient.GetTrip(requestCtx, &tripv1.GetTripRequest{TripId: id.String()})
-	requestCancel()
-	if err == nil {
-		t.Error("gRPC accepted a request during shutdown")
+	grpcStopped := false
+	for deadline := time.Now().Add(150 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		requestCtx, requestCancel = context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, err = grpcClient.GetTrip(requestCtx, &tripv1.GetTripRequest{TripId: id.String()})
+		requestCancel()
+		if status.Code(err) == codes.Unavailable {
+			grpcStopped = true
+			break
+		}
+	}
+	if !grpcStopped {
+		t.Error("gRPC accepted requests during shutdown")
 	}
 	select {
 	case err := <-exited:

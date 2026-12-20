@@ -101,6 +101,7 @@ func New(ctx context.Context, cfg config.Config) (*Application, error) {
 		positions.NewTicker(cfg.Position.CheckInterval), cfg.Position.StaleAfter, cfg.Position.RequestTimeout, cfg.Position.Workers)
 	position := positionusecase.New(repository, transactionManager, queue, metrics, time.Now)
 	server := triphttp.NewServer(createTrip, getTrip, finishTrip, pool, cfg.Database.QueryTimeout)
+	server.SetFinishTimeout(cfg.HTTPWriteTimeout)
 	server.SetPositions(position)
 	grpcServer := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler()), grpc.UnaryInterceptor(observability.Server(logger)))
 	tripv1.RegisterTripServiceServer(grpcServer, tripgrpc.New(createTrip, getTrip, finishTrip, position))
